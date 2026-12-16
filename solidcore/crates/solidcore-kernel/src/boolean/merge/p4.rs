@@ -2600,6 +2600,11 @@ fn classify_remaining(
                     break;
                 }
             }
+            // Not upstream: a face whose every edge point lies on `opposite`'s boundary takes
+            // the region its inside lies in (`p1::face_inside_region`).
+            if region.is_none() {
+                region = p1::face_inside_region(opposite_k, &query, opposite, source, f)?;
+            }
             let Some(region) = region else {
                 // Not upstream: a face whose every edge point lies on `opposite`'s boundary
                 // and whose inside lies on a face of `opposite` within the tolerance, the two
