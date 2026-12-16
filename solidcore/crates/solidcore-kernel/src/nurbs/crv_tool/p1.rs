@@ -957,7 +957,7 @@ impl ElevationPlan {
             });
         }
 
-        let mut points = Vec::with_capacity(n_new);
+        let mut points = Vec::new();
         for i in 0..n_new {
             let args = knots.get(i + 1..=i + q).ok_or_else(|| oob(op))?;
             if let [v, rest @ ..] = args {
@@ -1045,7 +1045,7 @@ impl ElevationPlan {
 
         // sums[r][e]: per level r, the sum over picks of size r of de Boor entry e
         let mut sums: Vec<Vec<[f64; 4]>> = (0..=p).map(|r| vec![[0.0; 4]; p + 1 - r]).collect();
-        let mut out = Vec::with_capacity(self.points.len());
+        let mut out = Vec::new();
         for (first, ratios) in &self.points {
             let Some(ratios) = ratios else {
                 out.push(*pw.get(*first).ok_or_else(|| oob(op))?);
@@ -1064,7 +1064,7 @@ impl ElevationPlan {
                 // deepest level first, so each reads the level below before this
                 // argument touches it
                 for r in (1..=p.min(m + 1)).rev() {
-                    let (below, above) = sums.split_at_mut(r);
+                    let (below, above) = sums.split_at_mut_checked(r).ok_or_else(|| oob(op))?;
                     let (Some(src), Some(dst)) = (below.last(), above.first_mut()) else {
                         return Err(oob(op));
                     };

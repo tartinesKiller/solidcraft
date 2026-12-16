@@ -634,7 +634,7 @@ pub fn elevate_degree(sur: &Surface, t: usize, dir: Direction) -> Result<Surface
     let knots = kn.get(..=ix(rk, OP)?).ok_or_else(|| oob(OP))?;
     let plan = ElevationPlan::new(knots, ix(deg, OP)?, t, OP)?;
     let row_len = ix(hi, OP)? + 1;
-    let mut qlines = Vec::with_capacity(lines.len());
+    let mut qlines = Vec::new();
     for row in lines.iter() {
         qlines.push(plan.apply(row.get(..row_len).ok_or_else(|| oob(OP))?, OP)?);
     }
