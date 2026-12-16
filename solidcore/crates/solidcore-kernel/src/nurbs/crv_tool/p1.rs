@@ -52,9 +52,7 @@
 
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::nurbs::basis_basic::find_global_max;
-use crate::nurbs::bezier::{
-    check_short_degree, elevate_degree as bez_elevate_degree, elevation_matrix,
-};
+use crate::nurbs::bezier::check_short_degree;
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::geom::dist_cpt_cpt_homo;
 use crate::nurbs::knots::{KnotVector, Side, MAX_DEGREE};
@@ -882,210 +880,228 @@ impl Curve {
         }
     }
 
-    /// Elevates the degree by `t` (`N_CrvElevateDegree`, algorithm A5.9): Bezier
-    /// segments are extracted, elevated and the knots between them removed again.
+    /// Elevates the degree by `t` (`N_CrvElevateDegree`): the same curve as a
+    /// B-spline of degree `p + t`, every distinct knot's multiplicity raised by `t`.
     ///
-    /// Errors with [`NurbsFailure::Degree`] when `p + t > MAX_DEGREE`, with
-    /// [`NurbsFailure::Knots`] for an invalid knot vector ([`KnotVector::validate`]), and
-    /// with the errors of the Bezier elevation.
+    /// Each new control point is the elevated blossom of one polynomial piece
+    /// (`ElevationPlan`), not A5.9's Bezier extraction and knot removal, whose
+    /// removal step divides by the span between neighbouring knots and so moves the
+    /// curve when two knots are a few ulps apart.
+    ///
+    /// Errors with [`NurbsFailure::Degree`] when `p + t > MAX_DEGREE`, and with
+    /// [`NurbsFailure::Knots`] for an invalid knot vector ([`KnotVector::validate`]).
     pub fn elevate_degree(&self, t: usize) -> Result<Curve> {
         const OP: &str = "nurbs::crv_tool::p1::Curve::elevate_degree";
-        let pw = self.cpts();
-        let up = self.knots();
-        let pu = self.degree();
-        let np = sx(self.n(), OP)?;
-        let mp = sx(self.m(), OP)?;
-        check_short_degree(pu, OP)?;
-        let p = sx(pu, OP)?;
-        let knt = self.knot_vector()?;
+        let knots = self.knots().get(..=self.m()).ok_or_else(|| oob(OP))?;
+        let plan = ElevationPlan::new(knots, self.degree(), t, OP)?;
+        let pw = self.cpts().get(..=self.n()).ok_or_else(|| oob(OP))?;
+        let qw = plan.apply(pw, OP)?;
+        curve(qw, plan.degree(), plan.knots().to_vec(), OP)
+    }
+}
 
-        // Check error.
-        if pu.checked_add(t).is_none_or(|q| q > MAX_DEGREE) {
-            return Err(SolidError::nurbs(OP, NurbsFailure::Degree));
+/// Degree elevation by `t` of B-splines on one clamped knot vector, as blossoms.
+///
+/// Elevated control point `i` is `Q_i = F'(v_{i+1}, .., v_{i+q})` over the new knots
+/// `v`, where `F'` is the blossom of the elevated piece on any span `[v_j, v_{j+1})`
+/// with `i <= j <= i + q`, and `F'(y_1..y_q)` is the average of the old piece's
+/// blossom `F` over the `C(q, p)` ways to pick `p` of the `y`. `F` is de Boor's
+/// algorithm with argument `x_r` at level `r`; the level maps are linear, so the sum
+/// over all picks runs as one pass over the `y` (keeping, per level, the sum over
+/// picks of that size). The span used is the longest one allowed: the level ratios
+/// `(x - u_k) / (u_{k+p+1-r} - u_k)` then stay near `[0, 1]` and a very short span
+/// is never divided by unless every allowed span is that short (when the arguments
+/// sit on its ends and the ratios are exactly 0 or 1).
+///
+/// Where all `q` arguments are one knot `v` and the old curve also has a control point
+/// at `v` with full multiplicity (`u_{k+1} = .. = u_{k+p} = v`: the ends, and C0
+/// joints), both are the curve point at `v`, and that old point is copied exactly.
+///
+/// The plan depends on the knots only, so a surface applies one plan to every row.
+pub(crate) struct ElevationPlan {
+    p: usize,
+    q: usize,
+    knots: Vec<f64>,
+    /// Per new control point: the old span's first control index and the ratios,
+    /// `ratios[(m * p + (r - 1)) * p + k]` for argument `m`, level `r`, entry `k`;
+    /// no ratios for an exact copy of that old control point.
+    points: Vec<(usize, Option<Vec<f64>>)>,
+}
+
+impl ElevationPlan {
+    /// The plan raising degree `p` on `up` by `t`.
+    ///
+    /// Errors: [`NurbsFailure::Degree`] when `p + t > MAX_DEGREE`;
+    /// [`NurbsFailure::Knots`] for an invalid knot vector.
+    pub(crate) fn new(up: &[f64], p: usize, t: usize, op: &'static str) -> Result<Self> {
+        check_short_degree(p, op)?;
+        if p.checked_add(t).is_none_or(|q| q > MAX_DEGREE) {
+            return Err(SolidError::nurbs(op, NurbsFailure::Degree));
         }
-        knt.validate(pu)?;
+        KnotVector::from_slice(up)?.validate(p)?;
+        let q = p + t;
 
-        let s = sx(knt.span_count(pu), OP)?;
-        let ts = sx(t, OP)?;
-        let nq = np + ts * s;
-        let qu = pu + t;
-        let q = sx(qu, OP)?;
-        let mq = mp + ts * (s + 1);
-
-        let mut qw: Vec<CPoint> = storage(nq, OP)?;
-        let mut uq: Vec<f64> = storage(mq, OP)?;
-
-        // See if elevation is required.
+        // New knots: every distinct value t more times (the ends p + 1 + t = q + 1).
+        let mut knots = Vec::new();
+        for run in up.chunk_by(|a, b| a == b) {
+            let v = *run.first().ok_or_else(|| oob(op))?;
+            knots.extend(std::iter::repeat_n(v, run.len() + t));
+        }
+        let n_new = knots.len().checked_sub(q + 1).ok_or_else(|| oob(op))?;
         if t == 0 {
-            for i in 0..=np {
-                set(&mut qw, i, get(pw, i, OP)?, OP)?;
-            }
-            for i in 0..=mp {
-                set(&mut uq, i, get(up, i, OP)?, OP)?;
-            }
-            return curve(qw, qu, uq, OP);
+            return Ok(Self {
+                p,
+                q,
+                knots,
+                points: Vec::new(),
+            });
         }
 
-        let mut bw: Vec<CPoint> = storage(p, OP)?;
-        let mut nw: Vec<CPoint> = storage(p, OP)?;
-        let mut dw: Vec<CPoint> = storage(q, OP)?;
-        let mut alfs: Vec<f64> = storage(p, OP)?;
-        let mut omas: Vec<f64> = storage(p, OP)?;
-
-        // Initialize.
-        let mut a = p;
-        let mut b = p + 1;
-        let mut r: isize = -1;
-        let mut cind: isize = 1;
-        let mut kind = q + 1;
-
-        for i in 0..=q {
-            set(&mut uq, i, get(up, a, OP)?, OP)?;
-        }
-        set(&mut qw, 0, get(pw, 0, OP)?, OP)?;
-        for i in 0..=p {
-            set(&mut bw, i, get(pw, i, OP)?, OP)?;
-        }
-
-        // Get degree elevation matrix.
-        let dm = elevation_matrix(pu, t)?;
-
-        // Loop through the knot vector: extract the i-th Bezier segment, degree
-        // elevate it, remove the knot between the i-th and the (i-1)-th segment.
-        while b < mp {
-            // Get multiplicity of the knot.
-            let i0 = b;
-            while b < mp && get(up, b, OP)? == get(up, b + 1, OP)? {
-                b += 1;
-            }
-            let mlt = b - i0 + 1;
-
-            // Insert knot to get Bezier segment.
-            let oldr = r;
-            r = p - mlt;
-            let lbz = if oldr > 0 { (oldr + 2) / 2 } else { 1 };
-            let rbz = if r > 0 { q - (r + 1) / 2 } else { q };
-
-            if r > 0 {
-                // Save the alphas.
-                let num = get(up, b, OP)? - get(up, a, OP)?;
-                let mut k = p;
-                while k > mlt {
-                    let al = num / (get(up, a + k, OP)? - get(up, a, OP)?);
-                    set(&mut alfs, k - mlt - 1, al, OP)?;
-                    set(&mut omas, k - mlt - 1, 1.0 - al, OP)?;
-                    k -= 1;
-                }
-
-                // Now insert the knot.
-                for j in 1..=r {
-                    let save = r - j;
-                    let s = mlt + j;
-                    let mut k = p;
-                    while k >= s {
-                        let c = CPoint::combine2(
-                            get(&alfs, k - s, OP)?,
-                            get(&bw, k, OP)?,
-                            get(&omas, k - s, OP)?,
-                            get(&bw, k - 1, OP)?,
-                        );
-                        set(&mut bw, k, c, OP)?;
-                        k -= 1;
+        let mut points = Vec::with_capacity(n_new);
+        for i in 0..n_new {
+            let args = knots.get(i + 1..=i + q).ok_or_else(|| oob(op))?;
+            if let [v, rest @ ..] = args {
+                if rest.iter().all(|w| w == v) {
+                    let pinned = (0..up.len().saturating_sub(p + 1)).find(|&k| {
+                        up.get(k + 1..=k + p)
+                            .is_some_and(|w| w.iter().all(|x| x == v))
+                    });
+                    if let Some(k) = pinned {
+                        points.push((k, None));
+                        continue;
                     }
-                    set(&mut nw, save, get(&bw, p, OP)?, OP)?;
                 }
             }
-
-            // Now degree elevate the Bezier segment.
-            bez_elevate_degree(&bw, pu, t, &dm, ux(lbz, OP)?, qu, &mut dw)?;
-
-            // Remove the knot UP[a].
-            if oldr > 1 {
-                let mut first = kind - 2;
-                let den = get(up, b, OP)? - get(up, a, OP)?;
-                let bet = (get(up, b, OP)? - get(&uq, kind - 1, OP)?) / den;
-                let omb = 1.0 - bet;
-
-                for (k, last) in (1..oldr).zip(kind..) {
-                    let mut i = first;
-                    let mut j = last;
-                    let mut l = j - kind + 1;
-                    while j - i > k {
-                        if i < cind {
-                            let alf = (get(up, b, OP)? - get(&uq, i, OP)?)
-                                / (get(up, a, OP)? - get(&uq, i, OP)?);
-                            let oma = 1.0 - alf;
-                            let c =
-                                CPoint::combine2(alf, get(&qw, i, OP)?, oma, get(&qw, i - 1, OP)?);
-                            set(&mut qw, i, c, OP)?;
-                        }
-                        if j >= lbz {
-                            if j - k <= kind - q + oldr {
-                                let gam = (get(up, b, OP)? - get(&uq, j - k, OP)?) / den;
-                                let omg = 1.0 - gam;
-                                let c = CPoint::combine2(
-                                    gam,
-                                    get(&dw, l, OP)?,
-                                    omg,
-                                    get(&dw, l + 1, OP)?,
-                                );
-                                set(&mut dw, l, c, OP)?;
-                            } else {
-                                let c = CPoint::combine2(
-                                    bet,
-                                    get(&dw, l, OP)?,
-                                    omb,
-                                    get(&dw, l + 1, OP)?,
-                                );
-                                set(&mut dw, l, c, OP)?;
-                            }
-                        }
-                        i += 1;
-                        j -= 1;
-                        l -= 1;
+            // the longest non-empty span [v_j, v_{j+1}) with i <= j <= i + q
+            let mut best: Option<(f64, f64)> = None;
+            for j in i..=i + q {
+                let (Some(&a), Some(&b)) = (knots.get(j), knots.get(j + 1)) else {
+                    continue;
+                };
+                if b > a && best.is_none_or(|(ba, bb)| b - a > bb - ba) {
+                    best = Some((a, b));
+                }
+            }
+            let (start, _) = best.ok_or_else(|| oob(op))?;
+            // the old span starting there: [u_j, u_{j+1}), control points j-p..=j
+            let j = up
+                .partition_point(|&u| u <= start)
+                .checked_sub(1)
+                .ok_or_else(|| oob(op))?;
+            let first = j.checked_sub(p).ok_or_else(|| oob(op))?;
+            let mut ratios = vec![0.0; q * p * p];
+            for (m, &y) in args.iter().enumerate() {
+                for r in 1..=p {
+                    for e in 0..=p - r {
+                        // entry e of level r is d^r_k, k = j - p + r + e
+                        let k = first + r + e;
+                        let lo = *up.get(k).ok_or_else(|| oob(op))?;
+                        let hi = *up.get(k + p + 1 - r).ok_or_else(|| oob(op))?;
+                        let slot = ratios
+                            .get_mut((m * p + (r - 1)) * p + e)
+                            .ok_or_else(|| oob(op))?;
+                        *slot = (y - lo) / (hi - lo);
                     }
-                    first -= 1;
                 }
             }
+            points.push((first, Some(ratios)));
+        }
+        Ok(Self {
+            p,
+            q,
+            knots,
+            points,
+        })
+    }
 
-            // Load knot vector and control points.
-            if a != p {
-                for _ in 0..q - oldr {
-                    set(&mut uq, kind, get(up, a, OP)?, OP)?;
-                    kind += 1;
-                }
-            }
-            for i in lbz..=rbz {
-                set(&mut qw, cind, get(&dw, i, OP)?, OP)?;
-                cind += 1;
-            }
+    /// The new degree.
+    pub(crate) fn degree(&self) -> usize {
+        self.q
+    }
 
-            // Initialize for next pass through.
-            if b < mp {
-                for i in 0..r {
-                    set(&mut bw, i, get(&nw, i, OP)?, OP)?;
-                }
-                for i in r..=p {
-                    set(&mut bw, i, get(pw, b - p + i, OP)?, OP)?;
-                }
-                a = b;
-                b += 1;
+    /// The new knots.
+    pub(crate) fn knots(&self) -> &[f64] {
+        &self.knots
+    }
+
+    /// The elevated control points of one row `pw` of the old control points.
+    pub(crate) fn apply(&self, pw: &[CPoint], op: &'static str) -> Result<Vec<CPoint>> {
+        if self.points.is_empty() {
+            return Ok(pw.to_vec());
+        }
+        let (p, q) = (self.p, self.q);
+        let has_z = pw.iter().any(|c| c.z != crate::nurbs::math::NOZ);
+        let rational = pw.iter().all(|c| c.w != crate::nurbs::math::NOW);
+        let flat = |c: &CPoint| {
+            let z = if c.z == crate::nurbs::math::NOZ {
+                0.0
             } else {
-                // Get the end knot.
-                for i in 0..=q {
-                    set(&mut uq, kind + i, get(up, b, OP)?, OP)?;
+                c.z
+            };
+            [c.x, c.y, z, if rational { c.w } else { 0.0 }]
+        };
+        // C(q, p) picks
+        let picks = (0..p).fold(1.0, |acc, i| acc * ((q - i) as f64) / ((i + 1) as f64));
+
+        // sums[r][e]: per level r, the sum over picks of size r of de Boor entry e
+        let mut sums: Vec<Vec<[f64; 4]>> = (0..=p).map(|r| vec![[0.0; 4]; p + 1 - r]).collect();
+        let mut out = Vec::with_capacity(self.points.len());
+        for (first, ratios) in &self.points {
+            let Some(ratios) = ratios else {
+                out.push(*pw.get(*first).ok_or_else(|| oob(op))?);
+                continue;
+            };
+            let row0 = pw.get(*first..=*first + p).ok_or_else(|| oob(op))?;
+            for (r, level) in sums.iter_mut().enumerate() {
+                for (e, v) in level.iter_mut().enumerate() {
+                    *v = match (r, row0.get(e)) {
+                        (0, Some(c)) => flat(c),
+                        _ => [0.0; 4],
+                    };
                 }
             }
+            for m in 0..q {
+                // deepest level first, so each reads the level below before this
+                // argument touches it
+                for r in (1..=p.min(m + 1)).rev() {
+                    let (below, above) = sums.split_at_mut(r);
+                    let (Some(src), Some(dst)) = (below.last(), above.first_mut()) else {
+                        return Err(oob(op));
+                    };
+                    for (e, d) in dst.iter_mut().enumerate() {
+                        let al = *ratios
+                            .get((m * p + (r - 1)) * p + e)
+                            .ok_or_else(|| oob(op))?;
+                        let (Some(a), Some(b)) = (src.get(e), src.get(e + 1)) else {
+                            return Err(oob(op));
+                        };
+                        for (dd, (aa, bb)) in d.iter_mut().zip(a.iter().zip(b)) {
+                            *dd += (1.0 - al) * aa + al * bb;
+                        }
+                    }
+                }
+            }
+            let [x, y, z, w] = sums
+                .get(p)
+                .and_then(|l| l.first())
+                .copied()
+                .ok_or_else(|| oob(op))?
+                .map(|v| v / picks);
+            out.push(CPoint::new(
+                x,
+                y,
+                if has_z { z } else { crate::nurbs::math::NOZ },
+                if rational { w } else { crate::nurbs::math::NOW },
+            ));
         }
-
-        curve(qw, qu, uq, OP)
+        Ok(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nurbs::math::NOW;
+    use crate::nurbs::math::{NOW, NOZ};
 
     fn pt(x: f64, y: f64, z: f64) -> CPoint {
         CPoint::new(x, y, z, NOW)
@@ -1244,6 +1260,82 @@ mod tests {
             c.elevate_degree(15),
             Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Degree))
         ));
+    }
+
+    /// Elevation is exact: the raised curve is the same curve. With interior knots
+    /// a few ulps apart A5.9's knot removal divided by that span and moved the curve
+    /// by about 0.3 (found by SCX's truth catalogue).
+    #[test]
+    fn elevation_keeps_the_curve_when_knots_are_ulps_apart() {
+        use crate::nurbs::nurbs_crv::crv_eval;
+        let a = 0.5_f64;
+        let b = f64::from_bits(a.to_bits() + 3);
+        let pts = [
+            (0.0, 0.0, 0.0, 1.0),
+            (1.0, 2.0, 0.0, 1.0),
+            (2.0, -1.0, 1.0, 2.0),
+            (3.0, 2.0, 0.0, 0.5),
+            (4.0, 0.0, 2.0, 1.0),
+            (5.0, 1.0, 0.0, 3.0),
+            (6.0, 0.0, 0.0, 1.0),
+        ];
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.3, a, b, 1.0, 1.0, 1.0, 1.0];
+        for rational in [false, true] {
+            let pw = pts
+                .iter()
+                .map(|&(x, y, z, w)| {
+                    if rational {
+                        CPoint::new(x * w, y * w, z * w, w)
+                    } else {
+                        CPoint::new(x, y, z, NOW)
+                    }
+                })
+                .collect();
+            let c = Curve::new(pw, 3, u.clone()).unwrap();
+            for t in 1..=3 {
+                let e = c.elevate_degree(t).unwrap();
+                assert_eq!(e.degree(), 3 + t);
+                assert_eq!(e.cpts().first(), c.cpts().first());
+                assert_eq!(e.cpts().last(), c.cpts().last());
+                // (the ends are the end control points, compared above; crv_eval
+                // leaves them to its caller)
+                for i in 1..400 {
+                    let s = f64::from(i) / 400.0;
+                    for side in [Side::Left, Side::Right] {
+                        let p = crv_eval(&c, s, side).unwrap();
+                        let q = crv_eval(&e, s, side).unwrap();
+                        assert!(
+                            (p - q).length() < 1e-12,
+                            "t {t} rational {rational} at {s}: {p:?} vs {q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A C0 joint (a knot of multiplicity p) stays a control point, copied exactly.
+    #[test]
+    fn elevation_copies_the_points_at_full_multiplicity_knots() {
+        let pw = (0..7)
+            .map(|i| {
+                CPoint::new(
+                    0.1 * f64::from(i * i),
+                    crate::math::det::sin(f64::from(i)),
+                    NOZ,
+                    NOW,
+                )
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0];
+        let c = Curve::new(pw, 3, u).unwrap();
+        let e = c.elevate_degree(2).unwrap();
+        assert_eq!(
+            e.knots(),
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.4, 0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        );
+        assert_eq!(e.cpts().get(5), c.cpts().get(3));
+        assert!(e.cpts().iter().all(|p| p.z == NOZ && p.w == NOW));
     }
 
     #[test]

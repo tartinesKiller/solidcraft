@@ -43,15 +43,14 @@ use std::borrow::Cow;
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::math::max2;
 use crate::nurbs::basis_basic::find_global_max;
-use crate::nurbs::bezier::{elevation_matrix, srf_elevate_degree};
+use crate::nurbs::crv_tool::p1::ElevationPlan;
 use crate::nurbs::geom::dist_cpt_cpt_homo;
-use crate::nurbs::knots::{KnotVector, MAX_DEGREE};
+use crate::nurbs::knots::KnotVector;
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_MAX, WEIGHT_MIN};
 
 use super::p1::{
-    at, at2, check_interior, ix, oob, put, put2, span_mult, surface, sx, twice, zeros1, zeros2,
-    Local, Net,
+    at, at2, check_interior, ix, oob, put, put2, span_mult, surface, sx, twice, zeros1, Local, Net,
 };
 
 /// Upstream `sto`: relative parameter tolerance of the basis maxima searched by
@@ -604,9 +603,9 @@ pub fn remove_one_knot(
     Ok(mr)
 }
 
-/// Elevates the degree of `sur` in `dir` by `t` (`N_SrfElevateDegree`, the surface
-/// form of algorithm A5.9): each row of the net is cut into Bezier strips, elevated
-/// and the knots between them removed again.
+/// Elevates the degree of `sur` in `dir` by `t` (`N_SrfElevateDegree`): every row
+/// of the net along `dir` is elevated as a curve, by one elevation plan for the
+/// knots ([`Curve::elevate_degree`](crate::nurbs::crv_basic::Curve::elevate_degree)).
 ///
 /// Errors: [`NurbsFailure::Degree`] when the new degree exceeds `MAX_DEGREE`;
 /// [`NurbsFailure::Knots`] for an invalid knot vector in `dir`; [`NurbsFailure::CallFailed`] for
@@ -631,38 +630,17 @@ pub fn elevate_degree(sur: &Surface, t: usize, dir: Direction) -> Result<Surface
         Direction::UV => return Err(SolidError::nurbs(OP, NurbsFailure::CallFailed)),
     };
 
-    // Check parameters and compute highest indexes.
-    let degu = ix(deg, OP)?;
-    if degu.checked_add(t).is_none_or(|d| d > MAX_DEGREE) {
-        return Err(SolidError::nurbs(OP, NurbsFailure::Degree));
+    // One plan for the knots, applied to every row (`Curve::elevate_degree`).
+    let knots = kn.get(..=ix(rk, OP)?).ok_or_else(|| oob(OP))?;
+    let plan = ElevationPlan::new(knots, ix(deg, OP)?, t, OP)?;
+    let row_len = ix(hi, OP)? + 1;
+    let mut qlines = Vec::with_capacity(lines.len());
+    for row in lines.iter() {
+        qlines.push(plan.apply(row.get(..row_len).ok_or_else(|| oob(OP))?, OP)?);
     }
-    let kv = KnotVector::from_slice(kn)?;
-    kv.validate(degu)?;
-    let spans = sx(kv.span_count(degu), OP)?;
-    let ts = sx(t, OP)?;
-    let hq = hi + ts * spans;
-    let rq = rk + ts * (spans + 1);
-    let dq = deg + ts;
-
-    let (qlines, kq) = if t == 0 {
-        // No elevation required: copy.
-        (lines.into_owned(), kn.to_vec())
-    } else {
-        elevate_rows(
-            &lines,
-            ElevateArgs {
-                hi: hq,
-                deg,
-                rk,
-                rq,
-                dq,
-                t,
-                a: p.max(q),
-            },
-            kn,
-            OP,
-        )?
-    };
+    let kq = plan.knots().to_vec();
+    let hq = sx(qlines.first().map_or(0, Vec::len), OP)? - 1;
+    let dq = sx(plan.degree(), OP)?;
 
     match dir {
         Direction::U => {
@@ -671,256 +649,6 @@ pub fn elevate_degree(sur: &Surface, t: usize, dir: Direction) -> Result<Surface
         }
         _ => surface(cut(qlines, n, hq, OP)?, p, dq, up.to_vec(), kq, OP),
     }
-}
-
-/// Scalars of one degree elevation along the rows of a net.
-#[derive(Clone, Copy)]
-struct ElevateArgs {
-    /// Highest control point index along a new row.
-    hi: isize,
-    /// Old degree.
-    deg: isize,
-    /// Highest old knot index.
-    rk: isize,
-    /// Highest new knot index.
-    rq: isize,
-    /// New degree.
-    dq: isize,
-    /// Elevation increment (`> 0`).
-    t: usize,
-    /// `max(p, q)`: sizes of the scratch arrays.
-    a: isize,
-}
-
-/// The elevation loop of `N_SrfElevateDegree` for one direction: the new rows
-/// (`hi + 1` points each) and knots from the old rows `pw[row][i]` and knots `up`.
-fn elevate_rows(
-    pw: &[Vec<CPoint>],
-    args: ElevateArgs,
-    up: &[f64],
-    op: &'static str,
-) -> Result<(Net, Vec<f64>)> {
-    let ElevateArgs {
-        hi,
-        deg: pp,
-        rk: rp,
-        rq,
-        dq: pq,
-        t,
-        a: asz,
-    } = args;
-    let rows = sx(pw.len(), op)? - 1;
-    let ppu = ix(pp, op)?;
-    let pqu = ix(pq, op)?;
-
-    let mut qw: Net = zeros2(rows, hi, op)?;
-    let mut uq: Vec<f64> = zeros1(rq, op)?;
-    let mut bw: Net = zeros2(rows, pp, op)?;
-    let mut nw: Net = zeros2(rows, pp, op)?;
-    let mut dw: Net = zeros2(rows, pq, op)?;
-    let mut ralf: Vec<Vec<f64>> = zeros2(asz, twice(asz, op)?, op)?;
-    let mut roma: Vec<Vec<f64>> = zeros2(asz, twice(asz, op)?, op)?;
-    let mut rbet: Vec<Vec<f64>> = zeros2(asz, twice(asz, op)?, op)?;
-    let mut romb: Vec<Vec<f64>> = zeros2(asz, twice(asz, op)?, op)?;
-    let mut alfs: Vec<f64> = zeros1(asz, op)?;
-    let mut omas: Vec<f64> = zeros1(asz, op)?;
-
-    let mut a = pp;
-    let mut b = pp + 1;
-    let mut r: isize = -1;
-    let mut cind: isize = 1;
-    let mut kind = pq + 1;
-    let mut pind: isize = 0;
-
-    let ua = at(up, a, op)?;
-    for i in 0..=pq {
-        put(&mut uq, i, ua, op)?;
-    }
-
-    // Initialize Bezier strip.
-    for row in 0..=rows {
-        put2(&mut qw, row, 0, at2(pw, row, 0, op)?, op)?;
-        for i in 0..=pp {
-            put2(&mut bw, row, i, at2(pw, row, i, op)?, op)?;
-        }
-    }
-
-    // Get degree elevation matrix.
-    let dm = elevation_matrix(ppu, t)?;
-
-    // Loop through the knot vector: extract the i-th Bezier strip, degree elevate
-    // it, remove the knot between the i-th and the (i-1)-th strip.
-    while b < rp {
-        // Get multiplicity of the knot.
-        let i0 = b;
-        while b < rp && at(up, b, op)? == at(up, b + 1, op)? {
-            b += 1;
-        }
-        let mlt = b - i0 + 1;
-
-        let oldr = r;
-        r = pp - mlt;
-
-        let lbz = if oldr > 0 { (oldr + 2) / 2 } else { 1 };
-        let rbz = if r > 0 { pq - (r + 1) / 2 } else { pq };
-
-        // Save some entities.
-        if r > 0 {
-            let num = at(up, b, op)? - at(up, a, op)?;
-            let mut k = pp;
-            while k > mlt {
-                let al = num / (at(up, a + k, op)? - at(up, a, op)?);
-                put(&mut alfs, k - mlt - 1, al, op)?;
-                put(&mut omas, k - mlt - 1, 1.0 - al, op)?;
-                k -= 1;
-            }
-        }
-
-        let mut first = kind - 2;
-        let ub = at(up, b, op)?;
-        let den = ub - at(up, a, op)?;
-
-        for (k, last) in (1..oldr).zip(kind..) {
-            let mut i = first;
-            let mut j = last;
-            let ralf_k = ralf.get_mut(ix(k, op)?).ok_or_else(|| oob(op))?;
-            let roma_k = roma.get_mut(ix(k, op)?).ok_or_else(|| oob(op))?;
-            let rbet_k = rbet.get_mut(ix(k, op)?).ok_or_else(|| oob(op))?;
-            let romb_k = romb.get_mut(ix(k, op)?).ok_or_else(|| oob(op))?;
-            while j - i > k {
-                if i < cind {
-                    let uqi = at(&uq, i, op)?;
-                    let al = (ub - uqi) / (at(up, a, op)? - uqi);
-                    put(ralf_k, i - first, al, op)?;
-                    put(roma_k, i - first, 1.0 - al, op)?;
-                }
-                if j >= lbz {
-                    let be = (ub - at(&uq, j - k, op)?) / den;
-                    put(rbet_k, last - j, be, op)?;
-                    put(romb_k, last - j, 1.0 - be, op)?;
-                }
-                i += 1;
-                j -= 1;
-            }
-            first -= 1;
-        }
-
-        // For each row, perform curve degree elevation.
-        for row in 0..=rows {
-            pind = cind;
-
-            // Insert knot.
-            if r > 0 {
-                for j in 1..=r {
-                    let save = r - j;
-                    let s = mlt + j;
-                    let mut k = pp;
-                    while k >= s {
-                        let c = CPoint::combine2(
-                            at(&alfs, k - s, op)?,
-                            at2(&bw, row, k, op)?,
-                            at(&omas, k - s, op)?,
-                            at2(&bw, row, k - 1, op)?,
-                        );
-                        put2(&mut bw, row, k, c, op)?;
-                        k -= 1;
-                    }
-                    put2(&mut nw, row, save, at2(&bw, row, pp, op)?, op)?;
-                }
-            }
-
-            // Now degree elevate the Bezier strip.
-            srf_elevate_degree(
-                &bw,
-                ppu,
-                t,
-                &dm,
-                Direction::V,
-                ix(lbz, op)?,
-                pqu,
-                ix(row, op)?,
-                &mut dw,
-            )?;
-
-            // Remove the knot UP[a].
-            if oldr > 1 {
-                let mut first = kind - 2;
-                for (k, last) in (1..oldr).zip(kind..) {
-                    let mut i = first;
-                    let mut j = last;
-                    let mut l = j - kind + 1;
-                    let kk = ix(k, op)?;
-                    while j - i > k {
-                        if i < cind {
-                            let ra = ralf.get(kk).ok_or_else(|| oob(op))?;
-                            let ro = roma.get(kk).ok_or_else(|| oob(op))?;
-                            let c = CPoint::combine2(
-                                at(ra, i - first, op)?,
-                                at2(&qw, row, i, op)?,
-                                at(ro, i - first, op)?,
-                                at2(&qw, row, i - 1, op)?,
-                            );
-                            put2(&mut qw, row, i, c, op)?;
-                        }
-                        if j >= lbz {
-                            let rb = rbet.get(kk).ok_or_else(|| oob(op))?;
-                            let rm = romb.get(kk).ok_or_else(|| oob(op))?;
-                            let c = CPoint::combine2(
-                                at(rb, last - j, op)?,
-                                at2(&dw, row, l, op)?,
-                                at(rm, last - j, op)?,
-                                at2(&dw, row, l + 1, op)?,
-                            );
-                            put2(&mut dw, row, l, c, op)?;
-                        }
-                        i += 1;
-                        j -= 1;
-                        l -= 1;
-                    }
-                    first -= 1;
-                }
-            }
-
-            // Load control points.
-            for i in lbz..=rbz {
-                put2(&mut qw, row, pind, at2(&dw, row, i, op)?, op)?;
-                pind += 1;
-            }
-
-            // Initialize for next pass through.
-            if b < rp {
-                for i in 0..r {
-                    put2(&mut bw, row, i, at2(&nw, row, i, op)?, op)?;
-                }
-                for i in r..=pp {
-                    put2(&mut bw, row, i, at2(pw, row, b - pp + i, op)?, op)?;
-                }
-            }
-        }
-
-        cind = pind;
-
-        // Load knot vector and prepare for next pass through.
-        if a != pp {
-            let ua = at(up, a, op)?;
-            for _ in 0..(pq - oldr) {
-                put(&mut uq, kind, ua, op)?;
-                kind += 1;
-            }
-        }
-
-        if b < rp {
-            a = b;
-            b += 1;
-        } else {
-            let ub = at(up, b, op)?;
-            for i in 0..=pq {
-                put(&mut uq, kind + i, ub, op)?;
-            }
-        }
-    }
-
-    Ok((qw, uq))
 }
 
 #[cfg(test)]
@@ -983,6 +711,36 @@ mod tests {
         assert_eq!(ev.q(), 4);
         assert_eq!(ev.m(), 3 + 2 * 2);
         assert!(max_dist(&s, &ev) < 1e-12);
+    }
+
+    /// Elevation in either direction keeps the surface when two knots are a few
+    /// ulps apart (the curve case: `Curve::elevate_degree`).
+    #[test]
+    fn elevate_keeps_the_surface_when_knots_are_ulps_apart() {
+        let a = 0.5_f64;
+        let b = f64::from_bits(a.to_bits() + 3);
+        let net: Net = (0..7)
+            .map(|i| {
+                (0..7)
+                    .map(|j| {
+                        let (x, y) = (f64::from(i), f64::from(j));
+                        CPoint::new(x, y, det::sin(x * 1.3 - y * 0.7), NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.3, a, b, 1.0, 1.0, 1.0, 1.0];
+        let s = Surface::new(net, 3, 3, u.clone(), u).unwrap();
+        for dir in [Direction::U, Direction::V] {
+            for t in 1..=3 {
+                let e = elevate_degree(&s, t, dir).unwrap();
+                assert!(
+                    max_dist(&s, &e) < 1e-12,
+                    "{dir:?} by {t}: {}",
+                    max_dist(&s, &e)
+                );
+            }
+        }
     }
 
     #[test]

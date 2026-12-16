@@ -1,0 +1,1 @@
+blend: degree elevation computes each raised control point from blossoms instead of A5.9's knot removal: the same curves and surfaces, control points moved in the last bits (and no longer by ~0.3 where two knots are ulps apart) (#33567)
